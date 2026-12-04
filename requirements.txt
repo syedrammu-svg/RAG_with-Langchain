@@ -1,6 +1,12 @@
 streamlit
-pypdf
-sentence-transformers
-faiss-cpu
-groq
 python-dotenv
+langchain
+langchain-community
+langchain-groq
+langchain-huggingface
+langchain-text-splitters
+faiss-cpu
+sentence-transformers
+pypdf
+beautifulsoup4
+httpx
