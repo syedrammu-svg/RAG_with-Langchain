@@ -1,5 +1,7 @@
 import os
 import glob
+import hashlib
+import shutil
 
 import streamlit as st
 from dotenv import load_dotenv
@@ -16,87 +18,89 @@ from langchain_core.prompts import PromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.runnables import RunnablePassthrough
 
-st.set_page_config(
-    page_title="RAG Document Chatbot",
-    page_icon="📄",
-    layout="wide"
-)
+# ── Config ────────────────────────────────────────────────────
 
 load_dotenv()
+st.set_page_config(page_title="RAG Document Chatbot", page_icon="📄", layout="wide")
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_MODEL   = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+INDEX_DIR    = ".faiss_cache"
 
 if not GROQ_API_KEY:
     st.error("GROQ_API_KEY is missing. Please add it to the .env file.")
     st.stop()
 
-if "messages" not in st.session_state:
-    st.session_state.messages = []
+for key, val in {"messages": [], "active_sources": [], "qa_chain": None}.items():
+    if key not in st.session_state:
+        st.session_state[key] = val
 
-if "current_source" not in st.session_state:
-    st.session_state.current_source = None
-
-# ── LangChain components ──────────────────────────────────────
+# ── Cached resources ──────────────────────────────────────────
 
 @st.cache_resource
-def load_embedding_model():
+def get_embeddings():
     return HuggingFaceEmbeddings(
         model_name="sentence-transformers/all-MiniLM-L6-v2",
         model_kwargs={"device": "cpu"},
-        encode_kwargs={"normalize_embeddings": True}
+        encode_kwargs={"normalize_embeddings": True},
     )
 
-embedding_model = load_embedding_model()
-
+@st.cache_resource
 def get_llm():
     return ChatGroq(
-        api_key=GROQ_API_KEY,
-        model=GROQ_MODEL,
-        temperature=0
+        api_key=GROQ_API_KEY, model=GROQ_MODEL, temperature=0,
+        http_client=httpx.Client(verify=False),
     )
 
-# ── Helpers ──────────────────────────────────────────────────
+embeddings = get_embeddings()
+llm        = get_llm()
 
-def load_pdf_documents(pdf_path):
-    loader = PyPDFLoader(pdf_path)
-    documents = loader.load()
-    return documents
+# ── FAISS disk cache ──────────────────────────────────────────
 
-def load_url_documents(url):
-    response = httpx.get(url, verify=False, follow_redirects=True, timeout=30)
-    soup = BeautifulSoup(response.text, "html.parser")
+def pdf_fingerprint():
+    files = sorted(glob.glob("pdf/*.pdf"))
+    sig   = "|".join(f"{os.path.basename(f)}:{os.path.getmtime(f)}" for f in files)
+    return hashlib.sha256(sig.encode()).hexdigest()
+
+def save_index(vs, fp):
+    path = os.path.join(INDEX_DIR, fp)
+    os.makedirs(path, exist_ok=True)
+    vs.save_local(path)
+
+def load_index(fp):
+    path = os.path.join(INDEX_DIR, fp)
+    if os.path.exists(os.path.join(path, "index.faiss")):
+        return FAISS.load_local(path, embeddings, allow_dangerous_deserialization=True)
+    return None
+
+# ── Loaders ───────────────────────────────────────────────────
+
+def load_pdfs():
+    docs, names = [], []
+    for path in sorted(glob.glob("pdf/*.pdf")):
+        name  = os.path.basename(path)
+        pages = PyPDFLoader(path).load()
+        for p in pages:
+            p.metadata["source"] = name
+        docs.extend(pages)
+        names.append(name)
+    return docs, names
+
+def load_url(url):
+    resp = httpx.get(url, verify=False, follow_redirects=True, timeout=30)
+    soup = BeautifulSoup(resp.text, "html.parser")
     for tag in soup(["script", "style", "nav", "footer", "header"]):
         tag.decompose()
-    text = soup.get_text(separator="\n")
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    clean_text = "\n".join(lines)
-    return [Document(page_content=clean_text, metadata={"source": url})]
+    text = "\n".join(l.strip() for l in soup.get_text("\n").splitlines() if l.strip())
+    return [Document(page_content=text, metadata={"source": url})]
 
-def split_documents(documents):
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=800,
-        chunk_overlap=150,
-        separators=["\n\n", "\n", ".", " ", ""]
-    )
-    chunks = splitter.split_documents(documents)
-    return chunks
+# ── RAG pipeline ──────────────────────────────────────────────
 
-def build_vectorstore(chunks, embeddings):
-    vectorstore = FAISS.from_documents(chunks, embeddings)
-    return vectorstore
-
-def build_qa_chain(vectorstore, llm):
-    retriever = vectorstore.as_retriever(
-        search_type="similarity",
-        search_kwargs={"k": 3}
-    )
-
-    prompt = PromptTemplate.from_template("""
-You are a document question-answering assistant.
-Answer the user's question using only the context provided from the document or webpage.
-If the answer is not available in the context, say: "I could not find that information in the document."
-Do not use outside knowledge. Keep the answer clear and concise.
+PROMPT = PromptTemplate.from_template("""
+You are a document Q&A assistant with access to multiple sources.
+Each context chunk is tagged with its source (PDF name or URL).
+Answer using only the provided context. When comparing sources, say which source says what.
+If the answer isn't in the context, say: "I could not find that information in the loaded sources."
 
 Context:
 {context}
@@ -105,139 +109,137 @@ Question:
 {question}
 """)
 
-    def format_docs(docs):
-        return "\n\n".join(doc.page_content for doc in docs)
-
-    chain = (
-        {"context": retriever | format_docs, "question": RunnablePassthrough()}
-        | prompt
-        | llm
-        | StrOutputParser()
+def make_chain(vs):
+    retriever = vs.as_retriever(search_type="similarity", search_kwargs={"k": 5})
+    fmt = lambda docs: "\n\n---\n\n".join(
+        f"[Source: {d.metadata.get('source','Unknown')}]\n{d.page_content}" for d in docs
     )
-    return chain
+    return (
+        {"context": retriever | fmt, "question": RunnablePassthrough()}
+        | PROMPT | llm | StrOutputParser()
+    )
 
-# ── UI ───────────────────────────────────────────────────────
+def build_and_store(docs, sources, fp=None):
+    splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=150)
+    chunks   = splitter.split_documents(docs)
+    vs       = FAISS.from_documents(chunks, embeddings)
+    if fp:
+        save_index(vs, fp)
+    st.session_state.qa_chain       = make_chain(vs)
+    st.session_state.active_sources = sources
+    st.session_state.messages       = []
+
+def init_pdfs(force=False):
+    fp  = pdf_fingerprint()
+    vs  = None if force else load_index(fp)
+    _, names = load_pdfs()
+    if vs:
+        st.session_state.qa_chain       = make_chain(vs)
+        st.session_state.active_sources = names
+        st.session_state.messages       = []
+        return names, True
+    docs, names = load_pdfs()
+    build_and_store(docs, names, fp=fp)
+    return names, False
+
+# ── UI ────────────────────────────────────────────────────────
 
 st.title("📄 RAG Document Chatbot")
-st.write("Choose a source to chat with — a PDF from the library or any webpage URL.")
+st.write("All PDFs load automatically. Add a URL to compare with the PDFs.")
 
-pdf_files = sorted(glob.glob("pdf/*.pdf"))
-pdf_names = [os.path.basename(f) for f in pdf_files]
+with st.sidebar:
+    st.header("📚 Sources")
 
-col1, col2 = st.columns([1, 1])
-
-with col1:
-    st.subheader("📂 From PDF Library")
+    pdf_names = [os.path.basename(f) for f in sorted(glob.glob("pdf/*.pdf"))]
     if pdf_names:
-        selected_pdf = st.selectbox(
-            "Select a document",
-            options=pdf_names,
-            index=0
-        )
-        load_pdf_btn = st.button("Load PDF", use_container_width=True)
+        for n in pdf_names:
+            st.markdown(f"- `{n}`")
+        reload_btn = st.button("🔄 Reload PDFs", use_container_width=True, type="primary")
     else:
-        st.warning("No PDFs found in the `pdf/` folder. Add PDFs there to use this option.")
-        load_pdf_btn = False
-        selected_pdf = None
+        st.warning("No PDFs found in the `pdf/` folder.")
+        reload_btn = False
 
-with col2:
-    st.subheader("🌐 From a Webpage URL")
-    url_input = st.text_input(
-        "Paste a URL",
-        placeholder="https://www.microsoft.com/investor/reports/ar24/index.html"
-    )
-    load_url_btn = st.button("Load URL", use_container_width=True)
+    st.divider()
 
-st.divider()
+    url_input   = st.text_input("🌐 Add a Webpage URL", placeholder="https://example.com")
+    add_url_btn = st.button("Add URL to Sources", use_container_width=True)
 
-# ── Load source and build QA chain ───────────────────────────
+    st.divider()
 
-documents = None
-source_label = None
+    if st.button("🗑️ Clear All & Reset", use_container_width=True):
+        st.session_state.update(messages=[], active_sources=[], qa_chain=None)
+        st.rerun()
 
-if load_pdf_btn and selected_pdf:
-    pdf_path = os.path.join("pdf", selected_pdf)
-    with st.spinner(f"Reading {selected_pdf}..."):
-        documents = load_pdf_documents(pdf_path)
-    source_label = selected_pdf
+    if st.session_state.active_sources:
+        st.subheader("✅ Active Sources")
+        for src in st.session_state.active_sources:
+            st.markdown(f"- `{src[:40]}{'...' if len(src) > 40 else ''}`")
 
-    if st.session_state.current_source != source_label:
-        st.session_state.messages = []
-        st.session_state.current_source = source_label
+# ── Auto-load on fresh start ──────────────────────────────────
 
-elif load_url_btn and url_input.strip():
-    with st.spinner("Fetching content from URL..."):
-        try:
-            documents = load_url_documents(url_input.strip())
-            source_label = url_input.strip()
-        except Exception as e:
-            st.error(f"Failed to fetch URL: {e}")
+if pdf_names and not st.session_state.qa_chain and not reload_btn:
+    cached = load_index(pdf_fingerprint())
+    msg    = "Loading from cache..." if cached else "First-time setup: building index (once only)..."
+    with st.spinner(msg):
+        names, from_cache = init_pdfs()
+    label = "Loaded from cache" if from_cache else "Indexed and cached"
+    st.success(f"✅ {label}: {', '.join(names)}")
 
-    if source_label and st.session_state.current_source != source_label:
-        st.session_state.messages = []
-        st.session_state.current_source = source_label
+# ── Reload PDFs button ────────────────────────────────────────
 
-elif st.session_state.current_source:
-    source_label = st.session_state.current_source
-    if source_label.startswith("http"):
-        with st.spinner("Re-loading webpage..."):
+if reload_btn and pdf_names:
+    fp = pdf_fingerprint()
+    cache_path = os.path.join(INDEX_DIR, fp)
+    if os.path.isdir(cache_path):
+        shutil.rmtree(cache_path)
+    with st.spinner("Re-indexing PDFs..."):
+        names, _ = init_pdfs(force=True)
+    st.success(f"✅ Re-indexed: {', '.join(names)}")
+
+# ── Add URL ───────────────────────────────────────────────────
+
+elif add_url_btn and url_input.strip():
+    pdf_sources = [s for s in st.session_state.active_sources if not s.startswith("http")]
+    if not pdf_sources:
+        st.warning("PDFs are still loading. Please wait and try again.")
+    elif url_input.strip() in st.session_state.active_sources:
+        st.info("URL is already loaded.")
+    else:
+        with st.spinner("Fetching URL and merging into index..."):
             try:
-                documents = load_url_documents(source_label)
+                pdf_docs, _ = load_pdfs()
+                url_docs    = load_url(url_input.strip())
+                build_and_store(pdf_docs + url_docs, pdf_sources + [url_input.strip()])
+                st.success(f"✅ Added: {url_input.strip()}")
             except Exception as e:
-                st.error(f"Failed to reload URL: {e}")
-    else:
-        pdf_path = os.path.join("pdf", source_label)
-        if os.path.exists(pdf_path):
-            documents = load_pdf_documents(pdf_path)
+                st.error(f"Failed to fetch URL: {e}")
 
-# ── Build FAISS vectorstore and run QA chain ─────────────────
+# ── Chat ──────────────────────────────────────────────────────
 
-if documents:
-    if not any(doc.page_content.strip() for doc in documents):
-        st.error("No readable text found in this source.")
-        st.stop()
+if st.session_state.qa_chain:
+    st.divider()
 
-    st.success(f"✅ Loaded: **{source_label}**")
+    for msg in st.session_state.messages:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
 
-    with st.spinner("Splitting and embedding document..."):
-        chunks = split_documents(documents)
-        vectorstore = build_vectorstore(chunks, embedding_model)
-
-    llm = get_llm()
-    qa_chain = build_qa_chain(vectorstore, llm)
-
-    # Show chat history
-    for message in st.session_state.messages:
-        with st.chat_message(message["role"]):
-            st.markdown(message["content"])
-
-    user_question = st.chat_input("Ask a question about the document")
-
-    if user_question:
-        st.session_state.messages.append({"role": "user", "content": user_question})
+    if question := st.chat_input("Ask a question across all loaded sources..."):
+        st.session_state.messages.append({"role": "user", "content": question})
         with st.chat_message("user"):
-            st.markdown(user_question)
+            st.markdown(question)
 
         try:
-            with st.chat_message("assistant"):
-                with st.spinner("Searching the document..."):
-                    answer = qa_chain.invoke(user_question).strip()
-
-                if not answer:
-                    st.error("The model returned an empty response.")
-                    st.stop()
-
-                st.markdown(answer)
-
-        except Exception as error:
-            st.error(
-                "Unable to generate an answer. "
-                "Please check your API key, model configuration, and internet connection."
-            )
-            st.exception(error)
+            with st.chat_message("assistant"), st.spinner("Thinking..."):
+                answer = st.session_state.qa_chain.invoke(question).strip()
+            if not answer:
+                st.error("The model returned an empty response.")
+                st.stop()
+            st.markdown(answer)
+            st.session_state.messages.append({"role": "assistant", "content": answer})
+        except Exception as e:
+            st.error("Unable to generate an answer. Check your API key and connection.")
+            st.exception(e)
             st.stop()
 
-        st.session_state.messages.append({"role": "assistant", "content": answer})
-
 else:
-    st.info("👆 Select a PDF or enter a URL above and click Load to get started.")
+    st.info("⏳ Setting up... please wait.")
