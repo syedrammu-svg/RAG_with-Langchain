@@ -110,7 +110,7 @@ Question:
 """)
 
 def make_chain(vs):
-    retriever = vs.as_retriever(search_type="similarity", search_kwargs={"k": 5})
+    retriever = vs.as_retriever(search_type="similarity", search_kwargs={"k": 15})
     fmt = lambda docs: "\n\n---\n\n".join(
         f"[Source: {d.metadata.get('source','Unknown')}]\n{d.page_content}" for d in docs
     )
